@@ -303,6 +303,25 @@ type WinLogEvent struct {
 	Q0, Q1 int
 }
 
+// ReadLog reads the next edit event from a window's per-window log fid.
+// It can be used with any fid opened on id/log, not just one owned by a Win.
+func ReadLog(fid io.Reader) (*WinLogEvent, error) {
+	br := bufio.NewReader(fid)
+	line, err := br.ReadString('\n')
+	if err != nil {
+		return nil, err
+	}
+	line = strings.TrimSuffix(line, "\n")
+	if len(line) < 5 {
+		return nil, fmt.Errorf("short log line: %q", line)
+	}
+	e := &WinLogEvent{Op: line[0]}
+	if _, err := fmt.Sscanf(line[2:], "%d %d", &e.Q0, &e.Q1); err != nil {
+		return nil, fmt.Errorf("bad log line: %q", line)
+	}
+	return e, nil
+}
+
 // ReadLog reads the next edit event from the window's per-window log file.
 func (w *Win) ReadLog() (*WinLogEvent, error) {
 	if _, err := w.fid("log"); err != nil {

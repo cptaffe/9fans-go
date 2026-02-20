@@ -47,6 +47,24 @@ func MountService(service string) (*Fsys, error) {
 	return fsys, err
 }
 
+// MountServiceConn is like MountService but also returns the Conn so the
+// caller can force-close the underlying socket independently of individual
+// Fid lifetimes.  In particular, Conn.Close closes the socket immediately,
+// causing any pending Fid operations on it to fail; this is the mechanism
+// used by Pool.Close to unblock long-polling Tread calls at shutdown.
+func MountServiceConn(service string) (*Conn, *Fsys, error) {
+	c, err := DialService(service)
+	if err != nil {
+		return nil, nil, err
+	}
+	fsys, err := c.Attach(nil, getuser(), "")
+	if err != nil {
+		c.Close()
+		return nil, nil, err
+	}
+	return c, fsys, nil
+}
+
 func MountServiceAname(service, aname string) (*Fsys, error) {
 	c, err := DialService(service)
 	if err != nil {

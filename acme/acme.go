@@ -395,29 +395,33 @@ type WinLogEvent struct {
 }
 
 // ArmLog arms the rdevent starting position for this window's per-window log.
-// It opens <id>/seq ORDWR, reads the current sequence number, then writes the
-// same value back; acme uses this to begin streaming log events from that
-// position.  If a body edit races between the read and the write, acme rejects
-// the write with ErrSeqMismatch and the caller should retry.  If the seq file
-// does not exist, ArmLog is a no-op and returns nil.
-func (w *Win) ArmLog() error {
+// It opens <id>/seq ORDWR, reads the current sequence number, writes it back
+// on the same fid, then closes it; acme records the write as the position from
+// which to begin streaming log events.  The seq value is returned so the caller
+// can initialise its own counter.
+//
+// If a body edit races between the read and the write, acme rejects the write
+// with ErrSeqMismatch; the caller should retry ArmLog immediately.  If the seq
+// file does not exist (older acme), ArmLog returns (0, nil) and is a no-op.
+func (w *Win) ArmLog() (int, error) {
 	fid, err := w.fs.Open(fmt.Sprintf("%d/seq", w.id), plan9.ORDWR)
 	if err != nil {
-		return nil // seq file not present; skip guard
+		return 0, nil // seq file not present; skip guard
 	}
 	defer fid.Close()
 	var buf [64]byte
 	n, err := fid.Read(buf[:])
 	if err != nil {
-		return err
+		return 0, err
 	}
+	seq, _ := strconv.Atoi(strings.TrimSpace(string(buf[:n])))
 	if _, err := fid.Write(buf[:n]); err != nil {
 		if strings.Contains(err.Error(), "seq mismatch") {
-			return ErrSeqMismatch
+			return 0, ErrSeqMismatch
 		}
-		return err
+		return 0, err
 	}
-	return nil
+	return seq, nil
 }
 
 // ResetLog closes and clears the cached per-window log fid and its buffered

@@ -257,10 +257,11 @@ func (r *LogReader) Read() (LogEvent, error) {
 	return LogEvent{id, op, name}, nil
 }
 
-// ErrSeqMismatch is returned by Win.ArmLog and Win.ReadLog when acme
-// detects that a body edit occurred between the rdevent position being armed
-// and the first read from the per-window log.  The caller should call
-// Win.ResetLog and retry from ArmLog.
+// ErrSeqMismatch is returned by Win.ReadWriteSeq, Win.WriteSeq, and
+// Win.ReadLog when acme detects that a body edit has advanced the seq past
+// the position that was last recorded or written.  For ReadWriteSeq/ReadLog,
+// call Win.Reset and retry ReadWriteSeq.  For WriteSeq, re-read the seq with
+// ReadSeq and retry.
 var ErrSeqMismatch = errors.New("seq mismatch")
 
 // Log returns a reader for the acme log file using the default connection.
@@ -394,16 +395,18 @@ type WinLogEvent struct {
 	Q0, Q1 int
 }
 
-// ArmLog arms the rdevent starting position for this window's per-window log.
-// It opens <id>/seq ORDWR, reads the current sequence number, writes it back
-// on the same fid, then closes it; acme records the write as the position from
-// which to begin streaming log events.  The seq value is returned so the caller
-// can initialise its own counter.
+// ReadWriteSeq records the window's current edit-sequence position with acme.
+// It opens <id>/seq ORDWR, reads the current seq number, writes it back on
+// the same fid, then closes it.  Acme uses the write to determine the
+// starting position for seq-guarded files (log, style, etc.) on subsequent
+// reads or writes.  The seq value is returned so the caller can initialise
+// its own counter.
 //
 // If a body edit races between the read and the write, acme rejects the write
-// with ErrSeqMismatch; the caller should retry ArmLog immediately.  If the seq
-// file does not exist (older acme), ArmLog returns (0, nil) and is a no-op.
-func (w *Win) ArmLog() (int, error) {
+// with ErrSeqMismatch; the caller should retry ReadWriteSeq immediately.  If
+// the seq file does not exist (older acme), ReadWriteSeq returns (0, nil)
+// and is a no-op.
+func (w *Win) ReadWriteSeq() (int, error) {
 	fid, err := w.fs.Open(fmt.Sprintf("%d/seq", w.id), plan9.ORDWR)
 	if err != nil {
 		return 0, nil // seq file not present; skip guard
@@ -424,10 +427,10 @@ func (w *Win) ArmLog() (int, error) {
 	return seq, nil
 }
 
-// ResetLog closes and clears the cached per-window log fid and its buffered
-// reader so that the next ReadLog call opens a fresh fid starting at the
-// position most recently armed by ArmLog.
-func (w *Win) ResetLog() {
+// Reset closes and clears the cached per-window log fid and its buffered
+// reader so that the next ReadLog call reopens the fid, starting at the
+// position most recently recorded by ReadWriteSeq.
+func (w *Win) Reset() {
 	if w.log != nil {
 		w.log.Close()
 		w.log = nil

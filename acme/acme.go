@@ -341,9 +341,11 @@ func (w *Win) Style(data []byte) error {
 }
 
 // A WinLogEvent is a single body-edit event read from a window's log file.
-// Op is 'I' (insert) or 'D' (delete).
-// For inserts, Q0 is the rune position and Q1 is the number of runes inserted.
-// For deletes, Q0 and Q1 are the start and end of the deleted range.
+// Op is one of:
+//   - 'I': insert; Q0 is the rune position, Q1 is the number of runes inserted.
+//   - 'D': delete; Q0 and Q1 are the start and end of the deleted range.
+//   - 'S': initial seq; Q0 is the window's current edit sequence number at
+//     the time the log file was opened.  Always the first event on a new log.
 type WinLogEvent struct {
 	Op     byte
 	Q0, Q1 int
@@ -362,12 +364,18 @@ func (w *Win) ReadLog() (*WinLogEvent, error) {
 		return nil, err
 	}
 	line = strings.TrimSuffix(line, "\n")
-	if len(line) < 5 {
+	if len(line) < 3 {
 		return nil, fmt.Errorf("short log line: %q", line)
 	}
 	e := &WinLogEvent{Op: line[0]}
-	if _, err := fmt.Sscanf(line[2:], "%d %d", &e.Q0, &e.Q1); err != nil {
-		return nil, fmt.Errorf("bad log line: %q", line)
+	if e.Op == 'S' {
+		if _, err := fmt.Sscanf(line[2:], "%d", &e.Q0); err != nil {
+			return nil, fmt.Errorf("bad seq line: %q", line)
+		}
+	} else {
+		if _, err := fmt.Sscanf(line[2:], "%d %d", &e.Q0, &e.Q1); err != nil {
+			return nil, fmt.Errorf("bad log line: %q", line)
+		}
 	}
 	return e, nil
 }

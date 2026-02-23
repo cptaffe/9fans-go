@@ -257,12 +257,15 @@ func (r *LogReader) Read() (LogEvent, error) {
 	return LogEvent{id, op, name}, nil
 }
 
-// ErrSeqMismatch is returned by Win.ReadWriteSeq, Win.WriteSeq, and
-// Win.ReadLog when acme detects that a body edit has advanced the seq past
-// the position that was last recorded or written.  For ReadWriteSeq/ReadLog,
-// call Win.Reset and retry ReadWriteSeq.  For WriteSeq, re-read the seq with
-// ReadSeq and retry.
-var ErrSeqMismatch = errors.New("seq mismatch")
+// ErrSeqMismatch is returned by Win.ReadWriteSeq, Win.WriteSeq, Win.Style,
+// and Win.ReadLog when acme detects that a body edit has advanced the seq
+// past the position that was last recorded or written.
+// For ReadWriteSeq/ReadLog, call Win.Reset and retry ReadWriteSeq.
+// For WriteSeq/Style, re-read the seq with ReadSeq and retry.
+//
+// ErrSeqMismatch is a client.Error so that errors.Is correctly matches it
+// through any wrapping layer using value equality on the underlying string.
+var ErrSeqMismatch client.Error = "seq mismatch"
 
 // Log returns a reader for the acme log file using the default connection.
 func Log() (*LogReader, error) {
@@ -343,8 +346,13 @@ func (w *Win) Style(data []byte) error {
 	if len(data) == 0 {
 		return nil
 	}
-	_, err = fid.Write(data)
-	return err
+	if _, err = fid.Write(data); err != nil {
+		if errors.Is(err, ErrSeqMismatch) {
+			return ErrSeqMismatch
+		}
+		return err
+	}
+	return nil
 }
 
 // ReadSeq reads the window's current edit sequence number from its seq file.
@@ -378,7 +386,7 @@ func (w *Win) WriteSeq(n int) error {
 	}
 	defer fid.Close()
 	if _, err = fmt.Fprintf(fid, "%d", n); err != nil {
-		if strings.Contains(err.Error(), "seq mismatch") {
+		if errors.Is(err, ErrSeqMismatch) {
 			return ErrSeqMismatch
 		}
 		return err
@@ -419,7 +427,7 @@ func (w *Win) ReadWriteSeq() (int, error) {
 	}
 	seq, _ := strconv.Atoi(strings.TrimSpace(string(buf[:n])))
 	if _, err := fid.Write(buf[:n]); err != nil {
-		if strings.Contains(err.Error(), "seq mismatch") {
+		if errors.Is(err, ErrSeqMismatch) {
 			return 0, ErrSeqMismatch
 		}
 		return 0, err
@@ -448,7 +456,7 @@ func (w *Win) ReadLog() (*WinLogEvent, error) {
 	}
 	line, err := w.elbuf.ReadString('\n')
 	if err != nil {
-		if strings.Contains(err.Error(), "seq mismatch") {
+		if errors.Is(err, ErrSeqMismatch) {
 			return nil, ErrSeqMismatch
 		}
 		return nil, err

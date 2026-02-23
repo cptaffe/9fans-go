@@ -371,6 +371,38 @@ func (w *Win) Style(data []byte) error {
 	return err
 }
 
+// ReadSeq reads the window's current edit sequence number from its seq file.
+// The seq number advances by one on every body insert or delete.
+func (w *Win) ReadSeq() (int, error) {
+	fid, err := w.fs.Open(fmt.Sprintf("%d/seq", w.id), plan9.OREAD)
+	if err != nil {
+		return 0, err
+	}
+	defer fid.Close()
+	b, err := io.ReadAll(fid)
+	if err != nil {
+		return 0, err
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil {
+		return 0, fmt.Errorf("parse seq %q: %w", strings.TrimSpace(string(b)), err)
+	}
+	return n, nil
+}
+
+// WriteSeq writes n to the window's seq file, arming acme's edit-sequence
+// check: a subsequent write to the window's style file will fail with
+// "seq mismatch" if any body edits occur between this call and that write.
+func (w *Win) WriteSeq(n int) error {
+	fid, err := w.fs.Open(fmt.Sprintf("%d/seq", w.id), plan9.OWRITE)
+	if err != nil {
+		return err
+	}
+	defer fid.Close()
+	_, err = fmt.Fprintf(fid, "%d", n)
+	return err
+}
+
 // A WinLogEvent is a single body-edit event read from a window's log file.
 // Op is 'I' (insert) or 'D' (delete).
 // For inserts, Q0 is the rune position and Q1 is the number of runes inserted.
@@ -393,18 +425,12 @@ func (w *Win) ReadLog() (*WinLogEvent, error) {
 		return nil, err
 	}
 	line = strings.TrimSuffix(line, "\n")
-	if len(line) < 3 {
+	if len(line) < 5 {
 		return nil, fmt.Errorf("short log line: %q", line)
 	}
 	e := &WinLogEvent{Op: line[0]}
-	if e.Op == 'S' {
-		if _, err := fmt.Sscanf(line[2:], "%d", &e.Q0); err != nil {
-			return nil, fmt.Errorf("bad seq line: %q", line)
-		}
-	} else {
-		if _, err := fmt.Sscanf(line[2:], "%d %d", &e.Q0, &e.Q1); err != nil {
-			return nil, fmt.Errorf("bad log line: %q", line)
-		}
+	if _, err := fmt.Sscanf(line[2:], "%d %d", &e.Q0, &e.Q1); err != nil {
+		return nil, fmt.Errorf("bad log line: %q", line)
 	}
 	return e, nil
 }

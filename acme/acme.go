@@ -127,28 +127,6 @@ func (f *Fsys) Windows() ([]WinInfo, error) {
 
 // Log returns a reader for the acme log file on this connection.
 func (f *Fsys) Log() (*LogReader, error) {
-	// Arm the rdevent starting position: open the seq file ORDWR, read the
-	// current sequence number, then write the same value back.  Acme uses
-	// this to know where to begin streaming log events.  If new events race
-	// between the read and the write, acme rejects the write with
-	// "seq mismatch"; propagate ErrSeqMismatch so the caller can retry.
-	seqFid, err := f.fs.Open("seq", plan9.ORDWR)
-	if err == nil {
-		var buf [64]byte
-		n, readErr := seqFid.Read(buf[:])
-		if readErr != nil {
-			seqFid.Close()
-			return nil, readErr
-		}
-		_, writeErr := seqFid.Write(buf[:n])
-		seqFid.Close()
-		if writeErr != nil {
-			if strings.Contains(writeErr.Error(), "seq mismatch") {
-				return nil, ErrSeqMismatch
-			}
-			return nil, writeErr
-		}
-	}
 	fid, err := f.fs.Open("log", plan9.OREAD)
 	if err != nil {
 		return nil, err
@@ -263,18 +241,9 @@ type LogEvent struct {
 }
 
 // Read reads an event from the acme log file.
-// ErrSeqMismatch is returned by LogReader.Read when the acme log detects
-// that events occurred between when the rdevent position was armed (via
-// Fsys.Log) and the first read.  The caller must open a new LogReader
-// (which re-arms the position at the current seq) and try again.
-var ErrSeqMismatch = errors.New("seq mismatch")
-
 func (r *LogReader) Read() (LogEvent, error) {
 	n, err := r.f.Read(r.buf[:])
 	if err != nil {
-		if strings.Contains(err.Error(), "seq mismatch") {
-			return LogEvent{}, ErrSeqMismatch
-		}
 		return LogEvent{}, err
 	}
 	f := strings.SplitN(string(r.buf[:n]), " ", 3)
@@ -287,6 +256,12 @@ func (r *LogReader) Read() (LogEvent, error) {
 	name = strings.TrimSpace(name)
 	return LogEvent{id, op, name}, nil
 }
+
+// ErrSeqMismatch is returned by Win.ArmLog and Win.ReadLog when acme
+// detects that a body edit occurred between the rdevent position being armed
+// and the first read from the per-window log.  The caller should call
+// Win.ResetLog and retry from ArmLog.
+var ErrSeqMismatch = errors.New("seq mismatch")
 
 // Log returns a reader for the acme log file using the default connection.
 func Log() (*LogReader, error) {
@@ -393,14 +368,21 @@ func (w *Win) ReadSeq() (int, error) {
 // WriteSeq writes n to the window's seq file, arming acme's edit-sequence
 // check: a subsequent write to the window's style file will fail with
 // "seq mismatch" if any body edits occur between this call and that write.
+// Returns ErrSeqMismatch if the window's seq has already advanced past n
+// (i.e. an edit raced between the preceding ReadSeq and this call).
 func (w *Win) WriteSeq(n int) error {
 	fid, err := w.fs.Open(fmt.Sprintf("%d/seq", w.id), plan9.OWRITE)
 	if err != nil {
 		return err
 	}
 	defer fid.Close()
-	_, err = fmt.Fprintf(fid, "%d", n)
-	return err
+	if _, err = fmt.Fprintf(fid, "%d", n); err != nil {
+		if strings.Contains(err.Error(), "seq mismatch") {
+			return ErrSeqMismatch
+		}
+		return err
+	}
+	return nil
 }
 
 // A WinLogEvent is a single body-edit event read from a window's log file.
@@ -410,6 +392,43 @@ func (w *Win) WriteSeq(n int) error {
 type WinLogEvent struct {
 	Op     byte
 	Q0, Q1 int
+}
+
+// ArmLog arms the rdevent starting position for this window's per-window log.
+// It opens <id>/seq ORDWR, reads the current sequence number, then writes the
+// same value back; acme uses this to begin streaming log events from that
+// position.  If a body edit races between the read and the write, acme rejects
+// the write with ErrSeqMismatch and the caller should retry.  If the seq file
+// does not exist, ArmLog is a no-op and returns nil.
+func (w *Win) ArmLog() error {
+	fid, err := w.fs.Open(fmt.Sprintf("%d/seq", w.id), plan9.ORDWR)
+	if err != nil {
+		return nil // seq file not present; skip guard
+	}
+	defer fid.Close()
+	var buf [64]byte
+	n, err := fid.Read(buf[:])
+	if err != nil {
+		return err
+	}
+	if _, err := fid.Write(buf[:n]); err != nil {
+		if strings.Contains(err.Error(), "seq mismatch") {
+			return ErrSeqMismatch
+		}
+		return err
+	}
+	return nil
+}
+
+// ResetLog closes and clears the cached per-window log fid and its buffered
+// reader so that the next ReadLog call opens a fresh fid starting at the
+// position most recently armed by ArmLog.
+func (w *Win) ResetLog() {
+	if w.log != nil {
+		w.log.Close()
+		w.log = nil
+	}
+	w.elbuf = nil
 }
 
 // ReadLog reads the next edit event from the window's per-window log file.
@@ -422,6 +441,9 @@ func (w *Win) ReadLog() (*WinLogEvent, error) {
 	}
 	line, err := w.elbuf.ReadString('\n')
 	if err != nil {
+		if strings.Contains(err.Error(), "seq mismatch") {
+			return nil, ErrSeqMismatch
+		}
 		return nil, err
 	}
 	line = strings.TrimSuffix(line, "\n")

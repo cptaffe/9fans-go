@@ -127,6 +127,28 @@ func (f *Fsys) Windows() ([]WinInfo, error) {
 
 // Log returns a reader for the acme log file on this connection.
 func (f *Fsys) Log() (*LogReader, error) {
+	// Arm the rdevent starting position: open the seq file ORDWR, read the
+	// current sequence number, then write the same value back.  Acme uses
+	// this to know where to begin streaming log events.  If new events race
+	// between the read and the write, acme rejects the write with
+	// "seq mismatch"; propagate ErrSeqMismatch so the caller can retry.
+	seqFid, err := f.fs.Open("seq", plan9.ORDWR)
+	if err == nil {
+		var buf [64]byte
+		n, readErr := seqFid.Read(buf[:])
+		if readErr != nil {
+			seqFid.Close()
+			return nil, readErr
+		}
+		_, writeErr := seqFid.Write(buf[:n])
+		seqFid.Close()
+		if writeErr != nil {
+			if strings.Contains(writeErr.Error(), "seq mismatch") {
+				return nil, ErrSeqMismatch
+			}
+			return nil, writeErr
+		}
+	}
 	fid, err := f.fs.Open("log", plan9.OREAD)
 	if err != nil {
 		return nil, err
@@ -241,9 +263,18 @@ type LogEvent struct {
 }
 
 // Read reads an event from the acme log file.
+// ErrSeqMismatch is returned by LogReader.Read when the acme log detects
+// that events occurred between when the rdevent position was armed (via
+// Fsys.Log) and the first read.  The caller must open a new LogReader
+// (which re-arms the position at the current seq) and try again.
+var ErrSeqMismatch = errors.New("seq mismatch")
+
 func (r *LogReader) Read() (LogEvent, error) {
 	n, err := r.f.Read(r.buf[:])
 	if err != nil {
+		if strings.Contains(err.Error(), "seq mismatch") {
+			return LogEvent{}, ErrSeqMismatch
+		}
 		return LogEvent{}, err
 	}
 	f := strings.SplitN(string(r.buf[:n]), " ", 3)
@@ -341,11 +372,9 @@ func (w *Win) Style(data []byte) error {
 }
 
 // A WinLogEvent is a single body-edit event read from a window's log file.
-// Op is one of:
-//   - 'I': insert; Q0 is the rune position, Q1 is the number of runes inserted.
-//   - 'D': delete; Q0 and Q1 are the start and end of the deleted range.
-//   - 'S': initial seq; Q0 is the window's current edit sequence number at
-//     the time the log file was opened.  Always the first event on a new log.
+// Op is 'I' (insert) or 'D' (delete).
+// For inserts, Q0 is the rune position and Q1 is the number of runes inserted.
+// For deletes, Q0 and Q1 are the start and end of the deleted range.
 type WinLogEvent struct {
 	Op     byte
 	Q0, Q1 int

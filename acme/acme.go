@@ -34,6 +34,13 @@ type Fsys struct {
 	fs *client.Fsys
 }
 
+// Close closes the connection to acme represented by f.
+// Only meaningful for Fsys values obtained via Mount; do not call on the
+// default Fsys (obtained implicitly by package-level functions).
+func (f *Fsys) Close() error {
+	return f.fs.Close()
+}
+
 // New creates a new acme window on this connection.
 func (f *Fsys) New() (*Win, error) {
 	fid, err := f.fs.Open("new/ctl", plan9.ORDWR)
@@ -395,12 +402,22 @@ func (w *Win) WriteSeq(n int) error {
 }
 
 // A WinLogEvent is a single body-edit event read from a window's log file.
+//
+// The format mirrors the acme event file:
+//
+//	op q0 q1 flags nr [text]
+//
 // Op is 'I' (insert) or 'D' (delete).
-// For inserts, Q0 is the rune position and Q1 is the number of runes inserted.
-// For deletes, Q0 and Q1 are the start and end of the deleted range.
+// For both operations Q0 and Q1 delimit the affected rune range [Q0, Q1).
+// For inserts, Q1 == Q0 + rune count.
+// Nr is the number of runes in Text (0 when the text field is absent,
+// e.g. when the insertion was larger than acme's event-size limit).
+// Text holds the inserted runes encoded as UTF-8; it is nil when Nr == 0.
 type WinLogEvent struct {
 	Op     byte
 	Q0, Q1 int
+	Nr     int    // runes in Text (0 if text was omitted)
+	Text   []byte // UTF-8; nil when Nr == 0
 }
 
 // ReadWriteSeq records the window's current edit-sequence position with acme.
@@ -447,6 +464,15 @@ func (w *Win) Reset() {
 }
 
 // ReadLog reads the next edit event from the window's per-window log file.
+//
+// The wire format is:
+//
+//	op SP q0 SP q1 SP flags SP nr SP [text] \n
+//
+// where text is exactly nr runes of UTF-8 and may contain embedded newlines.
+// ReadLog therefore parses the header field-by-field (like ReadEvent) rather
+// than using ReadString so that embedded newlines inside inserted text do not
+// truncate the parse.
 func (w *Win) ReadLog() (*WinLogEvent, error) {
 	if _, err := w.fid("log"); err != nil {
 		return nil, err
@@ -454,21 +480,82 @@ func (w *Win) ReadLog() (*WinLogEvent, error) {
 	if w.elbuf == nil {
 		w.elbuf = bufio.NewReader(w.log)
 	}
-	line, err := w.elbuf.ReadString('\n')
-	if err != nil {
-		if errors.Is(err, ErrSeqMismatch) {
-			return nil, ErrSeqMismatch
+
+	// getLogC reads one rune.  An ErrSeqMismatch response from acme arrives
+	// as a 9P error string read through bufio; surface it correctly.
+	getLogC := func() (rune, error) {
+		r, _, err := w.elbuf.ReadRune()
+		if err != nil {
+			if errors.Is(err, ErrSeqMismatch) {
+				return 0, ErrSeqMismatch
+			}
+			return 0, err
 		}
+		return r, nil
+	}
+
+	// getLogN reads a decimal integer terminated by a single space.
+	getLogN := func() (int, error) {
+		n := 0
+		for {
+			c, err := getLogC()
+			if err != nil {
+				return 0, err
+			}
+			if c == ' ' {
+				return n, nil
+			}
+			if c < '0' || c > '9' {
+				return 0, fmt.Errorf("log: expected digit or space, got %q", c)
+			}
+			n = n*10 + int(c-'0')
+		}
+	}
+
+	e := &WinLogEvent{}
+
+	// op
+	op, err := getLogC()
+	if err != nil {
 		return nil, err
 	}
-	line = strings.TrimSuffix(line, "\n")
-	if len(line) < 5 {
-		return nil, fmt.Errorf("short log line: %q", line)
+	e.Op = byte(op)
+
+	// space after op
+	if _, err := getLogC(); err != nil {
+		return nil, err
 	}
-	e := &WinLogEvent{Op: line[0]}
-	if _, err := fmt.Sscanf(line[2:], "%d %d", &e.Q0, &e.Q1); err != nil {
-		return nil, fmt.Errorf("bad log line: %q", line)
+
+	// q0 SP q1 SP flags SP nr SP
+	if e.Q0, err = getLogN(); err != nil {
+		return nil, fmt.Errorf("log q0: %w", err)
 	}
+	if e.Q1, err = getLogN(); err != nil {
+		return nil, fmt.Errorf("log q1: %w", err)
+	}
+	if _, err = getLogN(); err != nil { // flags (ignored)
+		return nil, fmt.Errorf("log flags: %w", err)
+	}
+	if e.Nr, err = getLogN(); err != nil {
+		return nil, fmt.Errorf("log nr: %w", err)
+	}
+
+	// text: exactly e.Nr runes, then a trailing \n
+	if e.Nr > 0 {
+		runes := make([]rune, e.Nr)
+		for i := range runes {
+			runes[i], err = getLogC()
+			if err != nil {
+				return nil, fmt.Errorf("log text[%d]: %w", i, err)
+			}
+		}
+		e.Text = []byte(string(runes))
+	}
+	// consume trailing \n
+	if _, err = getLogC(); err != nil {
+		return nil, fmt.Errorf("log trailing newline: %w", err)
+	}
+
 	return e, nil
 }
 

@@ -480,11 +480,16 @@ func (w *Win) ReadLog() (*WinLogEvent, error) {
 	if w.elbuf == nil {
 		w.elbuf = bufio.NewReader(w.log)
 	}
+	// Capture a local reference so that a concurrent Reset or CloseFiles call
+	// setting w.elbuf = nil cannot cause a nil-pointer crash inside the
+	// closures below.  If the underlying w.log is closed concurrently the read
+	// will return an I/O error, which is the correct behaviour.
+	elbuf := w.elbuf
 
 	// getLogC reads one rune.  An ErrSeqMismatch response from acme arrives
 	// as a 9P error string read through bufio; surface it correctly.
 	getLogC := func() (rune, error) {
-		r, _, err := w.elbuf.ReadRune()
+		r, _, err := elbuf.ReadRune()
 		if err != nil {
 			if errors.Is(err, ErrSeqMismatch) {
 				return 0, ErrSeqMismatch

@@ -164,6 +164,11 @@ func (f *File) walk(name string) *File {
 	return f
 }
 
+// Remove removes f from the tree.
+// It is an error to remove a non-empty directory.
+// Remove children before removing a directory.
+func (f *File) Remove() error { return f.remove() }
+
 // remove removes f from the tree.
 // It consumes a reference to f.
 func (f *File) remove() (err error) {

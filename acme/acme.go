@@ -162,6 +162,25 @@ func (r *LogReader) Read() (LogEvent, error) {
 	return LogEvent{id, op, name}, nil
 }
 
+// Fsys is a handle to a mounted acme file system.
+// Use Mount to obtain one.
+type Fsys struct{}
+
+// Mount mounts the acme file system and returns a handle to it.
+func Mount() (*Fsys, error) {
+	fsysOnce.Do(mountAcme)
+	if fsysErr != nil {
+		return nil, fsysErr
+	}
+	return &Fsys{}, nil
+}
+
+// Log returns a reader for the acme/log file.
+func (f *Fsys) Log() (*LogReader, error) { return Log() }
+
+// Windows returns a list of the existing acme windows.
+func (f *Fsys) Windows() ([]WinInfo, error) { return Windows() }
+
 // Log returns a reader reading the acme/log file.
 func Log() (*LogReader, error) {
 	fsysOnce.Do(mountAcme)
@@ -464,6 +483,11 @@ func (w *Win) fid(name string) (*client.Fid, error) {
 		}
 	}
 	return *f, nil
+}
+
+// ReadBody reads the full contents of the window body.
+func (w *Win) ReadBody() ([]byte, error) {
+	return w.ReadAll("body")
 }
 
 // ReadAll

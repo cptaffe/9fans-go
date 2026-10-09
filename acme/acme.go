@@ -434,7 +434,10 @@ type WinLogEvent struct {
 func (w *Win) ReadWriteSeq() (int, error) {
 	fid, err := w.fs.Open(fmt.Sprintf("%d/seq", w.id), plan9.ORDWR)
 	if err != nil {
-		return 0, nil // seq file not present; skip guard
+		if err.Error() == "file does not exist" {
+			return 0, nil // older acme without a seq file; skip guard
+		}
+		return 0, err
 	}
 	defer fid.Close()
 	var buf [64]byte
@@ -442,7 +445,10 @@ func (w *Win) ReadWriteSeq() (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	seq, _ := strconv.Atoi(strings.TrimSpace(string(buf[:n])))
+	seq, err := strconv.Atoi(strings.TrimSpace(string(buf[:n])))
+	if err != nil {
+		return 0, fmt.Errorf("parse seq %q: %w", strings.TrimSpace(string(buf[:n])), err)
+	}
 	if _, err := fid.Write(buf[:n]); err != nil {
 		if errors.Is(err, ErrSeqMismatch) {
 			return 0, ErrSeqMismatch

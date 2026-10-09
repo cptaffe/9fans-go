@@ -151,18 +151,21 @@ func (f *Fsys) Log() (*LogReader, error) {
 
 // A Win represents a single acme window and its control files.
 type Win struct {
-	fs         *client.Fsys
-	id         int
-	ctl        *client.Fid
-	tag        *client.Fid
-	body       *client.Fid
-	addr       *client.Fid
-	event      *client.Fid
-	data       *client.Fid
-	xdata      *client.Fid
-	errors     *client.Fid
-	log        *client.Fid
-	ebuf       *bufio.Reader
+	fs     *client.Fsys
+	id     int
+	ctl    *client.Fid
+	tag    *client.Fid
+	body   *client.Fid
+	addr   *client.Fid
+	event  *client.Fid
+	data   *client.Fid
+	xdata  *client.Fid
+	errors *client.Fid
+	seq    *client.Fid
+	ebuf   *bufio.Reader
+
+	logmu      sync.Mutex  // guards log and elbuf, which Reset and CloseFiles clear
+	log        *client.Fid // concurrently with a ReadLog blocked on it
 	elbuf      *bufio.Reader
 	c          chan *Event
 	elc        chan *WinLogEvent
@@ -272,11 +275,10 @@ func (r *LogReader) Read() (LogEvent, error) {
 	return LogEvent{id, op, name}, nil
 }
 
-// ErrSeqMismatch is returned by Win.ReadWriteSeq, Win.WriteSeq, Win.Style,
-// and Win.ReadLog when acme detects that a body edit has advanced the seq
-// past the position that was last recorded or written.
-// For ReadWriteSeq/ReadLog, call Win.Reset and retry ReadWriteSeq.
-// For WriteSeq/Style, re-read the seq with ReadSeq and retry.
+// ErrSeqMismatch is returned by a guarded operation (Win.ReadBody, Win.Style,
+// Win.ReadLog, and data access) when the body has moved past the seq armed
+// with WriteSeq or ReadWriteSeq.  Re-read the seq, arm it again and retry;
+// for ReadLog, call Win.Reset first.
 //
 // ErrSeqMismatch is a client.Error so that errors.Is correctly matches it
 // through any wrapping layer using value equality on the underlying string.
@@ -370,38 +372,46 @@ func (w *Win) Style(data []byte) error {
 	return nil
 }
 
+// The seq file works like addr.  Writing N arms a guard on the window.  The
+// next open of body, data, xdata, style or log takes the guard onto that
+// open file: every read and write through it then fails with ErrSeqMismatch
+// once the body has moved past N, and a log opened under a guard starts at
+// N.  Acme resets the guard when seq is opened with no other opens, so Win
+// keeps its seq file open (like addr) and its guards survive other clients
+// reading seq.  Arm immediately before the guarded open: another client
+// arming in between replaces the guard, as with addr.
+
 // ReadSeq reads the window's current edit sequence number from its seq file.
 // The seq number advances by one on every body insert or delete.
 func (w *Win) ReadSeq() (int, error) {
-	fid, err := w.fs.Open(fmt.Sprintf("%d/seq", w.id), plan9.OREAD)
+	fid, err := w.fid("seq")
 	if err != nil {
 		return 0, err
 	}
-	defer fid.Close()
-	b, err := io.ReadAll(fid)
-	if err != nil {
-		return 0, err
-	}
-	n, err := strconv.Atoi(strings.TrimSpace(string(b)))
-	if err != nil {
-		return 0, fmt.Errorf("parse seq %q: %w", strings.TrimSpace(string(b)), err)
-	}
-	return n, nil
+	return readSeq(fid)
 }
 
-// WriteSeq writes n to the window's seq file, arming acme's edit-sequence
-// guard.  The write itself always succeeds.  If the window's seq is not n
-// when a guarded operation runs (opening the style file, reading body or
-// data, writing data, or the first read of a log opened afterwards), that
-// operation fails with "seq mismatch".  The guard is per window, not per
-// connection.
+func readSeq(fid *client.Fid) (int, error) {
+	var buf [64]byte
+	n, err := fid.ReadAt(buf[:], 0)
+	if err != nil && err != io.EOF {
+		return 0, err
+	}
+	seq, err := strconv.Atoi(strings.TrimSpace(string(buf[:n])))
+	if err != nil {
+		return 0, fmt.Errorf("parse seq %q: %w", strings.TrimSpace(string(buf[:n])), err)
+	}
+	return seq, nil
+}
+
+// WriteSeq arms the window's seq guard with n; see the seq file notes above.
+// The write itself always succeeds.
 func (w *Win) WriteSeq(n int) error {
-	fid, err := w.fs.Open(fmt.Sprintf("%d/seq", w.id), plan9.OWRITE)
+	fid, err := w.fid("seq")
 	if err != nil {
 		return err
 	}
-	defer fid.Close()
-	_, err = fmt.Fprintf(fid, "%d", n)
+	_, err = fid.WriteAt([]byte(strconv.Itoa(n)), 0)
 	return err
 }
 
@@ -435,50 +445,63 @@ type WinLogEvent struct {
 	Text   []byte // UTF-8; nil when Nr == 0
 }
 
-// ReadWriteSeq records the window's current edit-sequence position with acme.
-// It opens <id>/seq ORDWR, reads the current seq number, writes it back on
-// the same fid, then closes it.  Acme uses the written value as the starting
-// position of logs opened afterwards and as the guard for the operations
-// listed under WriteSeq.  The seq value is returned so the caller can
-// initialise its own counter.
-//
-// The write always succeeds; an edit that lands after the read shows up as
-// ErrSeqMismatch from the next guarded operation, and the caller should call
-// ReadWriteSeq again.  If the window has no seq file (older acme),
-// ReadWriteSeq returns (0, nil) and is a no-op.
+// ReadWriteSeq arms the window's seq guard with its current seq and returns
+// that seq, so the caller can initialise its own counter.  The next guarded
+// open (see the seq file notes above) sees the body at that seq or fails
+// with ErrSeqMismatch.  If the window has no seq file (older acme),
+// ReadWriteSeq returns (0, nil) and arms nothing.
 func (w *Win) ReadWriteSeq() (int, error) {
-	fid, err := w.fs.Open(fmt.Sprintf("%d/seq", w.id), plan9.ORDWR)
+	fid, err := w.fid("seq")
 	if err != nil {
 		if isMissingSeq(err, w.id) {
 			return 0, nil
 		}
 		return 0, err
 	}
-	defer fid.Close()
-	var buf [64]byte
-	n, err := fid.Read(buf[:])
+	seq, err := readSeq(fid)
 	if err != nil {
 		return 0, err
 	}
-	seq, err := strconv.Atoi(strings.TrimSpace(string(buf[:n])))
-	if err != nil {
-		return 0, fmt.Errorf("parse seq %q: %w", strings.TrimSpace(string(buf[:n])), err)
-	}
-	if _, err := fid.Write(buf[:n]); err != nil {
+	if _, err := fid.WriteAt([]byte(strconv.Itoa(seq)), 0); err != nil {
 		return 0, err
 	}
 	return seq, nil
 }
 
-// Reset closes and clears the cached per-window log fid and its buffered
-// reader so that the next ReadLog call reopens the fid, starting at the
-// position most recently recorded by ReadWriteSeq.
+// Reset closes the window's log file, ending any ReadLog blocked on it.
+// The next ReadLog or OpenLog opens it again, at the position of a seq
+// guard armed just before, or else at the end of the log.
 func (w *Win) Reset() {
+	w.logmu.Lock()
+	defer w.logmu.Unlock()
 	if w.log != nil {
 		w.log.Close()
 		w.log = nil
 	}
 	w.elbuf = nil
+}
+
+// OpenLog opens the window's log file now rather than at the first ReadLog,
+// so that it takes a seq guard armed just before (ReadWriteSeq or WriteSeq)
+// as its starting position.  It does nothing if the log is already open.
+func (w *Win) OpenLog() error {
+	_, err := w.logReader()
+	return err
+}
+
+// logReader returns the buffered reader for the window's log file, opening
+// the file if needed.
+func (w *Win) logReader() (*bufio.Reader, error) {
+	w.logmu.Lock()
+	defer w.logmu.Unlock()
+	if w.elbuf == nil {
+		fid, err := w.fid("log")
+		if err != nil {
+			return nil, err
+		}
+		w.elbuf = bufio.NewReader(fid)
+	}
+	return w.elbuf, nil
 }
 
 // ReadLog reads the next edit event from the window's per-window log file.
@@ -492,17 +515,13 @@ func (w *Win) Reset() {
 // than using ReadString so that embedded newlines inside inserted text do not
 // truncate the parse.
 func (w *Win) ReadLog() (*WinLogEvent, error) {
-	if _, err := w.fid("log"); err != nil {
+	// The reader is taken under logmu but read without it, so that a
+	// concurrent Reset or CloseFiles can close the file and end the read with
+	// an I/O error.
+	elbuf, err := w.logReader()
+	if err != nil {
 		return nil, err
 	}
-	if w.elbuf == nil {
-		w.elbuf = bufio.NewReader(w.log)
-	}
-	// Capture a local reference so that a concurrent Reset or CloseFiles call
-	// setting w.elbuf = nil cannot cause a nil-pointer crash inside the
-	// closures below.  If the underlying w.log is closed concurrently the read
-	// will return an I/O error, which is the correct behaviour.
-	elbuf := w.elbuf
 
 	// getLogC reads one rune.  An ErrSeqMismatch response from acme arrives
 	// as a 9P error string read through bufio; surface it correctly.
@@ -633,11 +652,10 @@ func (w *Win) CloseFiles() {
 	w.errors.Close()
 	w.errors = nil
 
-	if w.log != nil {
-		w.log.Close()
-		w.log = nil
-	}
-	w.elbuf = nil
+	w.seq.Close()
+	w.seq = nil
+
+	w.Reset()
 }
 
 // Ctl writes the command format, ... to the window's ctl file.
@@ -690,6 +708,8 @@ func (w *Win) fid(name string) (*client.Fid, error) {
 	case "log":
 		f = &w.log
 		mode = plan9.OREAD
+	case "seq":
+		f = &w.seq
 	default:
 		return nil, errors.New("unknown acme file: " + name)
 	}

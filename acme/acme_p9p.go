@@ -2,7 +2,11 @@
 
 package acme
 
-import "9fans.net/go/plan9/client"
+import (
+	"os"
+
+	"9fans.net/go/plan9/client"
+)
 
 // mountAcme is called once by defaultOnce to set up the default Fsys.
 func mountAcme() {
@@ -19,9 +23,14 @@ func mountAcme() {
 // Use the package-level functions for simple tools that do not need
 // reconnect semantics.
 func Mount() (*Fsys, error) {
-	fs, err := client.MountService("acme")
+	conn, err := client.DialService("acme")
 	if err != nil {
 		return nil, err
 	}
-	return &Fsys{fs: fs}, nil
+	fs, err := conn.Attach(nil, os.Getenv("USER"), "")
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return &Fsys{fs: fs, conn: conn}, nil
 }

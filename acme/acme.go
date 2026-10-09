@@ -31,14 +31,22 @@ import (
 // Obtain one with Mount; simple tools use the package-level functions
 // which delegate to an internal default Fsys initialised via sync.Once.
 type Fsys struct {
-	fs *client.Fsys
+	fs   *client.Fsys
+	conn *client.Conn // set by Mount; nil for the default Fsys and on Plan 9
 }
 
-// Close closes the connection to acme represented by f.
-// Only meaningful for Fsys values obtained via Mount; do not call on the
-// default Fsys (obtained implicitly by package-level functions).
+// Close closes the connection to acme represented by f, which ends any
+// pending reads on it.  Only meaningful for Fsys values obtained via Mount;
+// do not call on the default Fsys (obtained implicitly by package-level
+// functions).
 func (f *Fsys) Close() error {
-	return f.fs.Close()
+	err := f.fs.Close()
+	if f.conn != nil {
+		if cerr := f.conn.Close(); err == nil {
+			err = cerr
+		}
+	}
+	return err
 }
 
 // New creates a new acme window on this connection.

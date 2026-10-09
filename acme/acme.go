@@ -390,23 +390,30 @@ func (w *Win) ReadSeq() (int, error) {
 }
 
 // WriteSeq writes n to the window's seq file, arming acme's edit-sequence
-// check: a subsequent write to the window's style file will fail with
-// "seq mismatch" if any body edits occur between this call and that write.
-// Returns ErrSeqMismatch if the window's seq has already advanced past n
-// (i.e. an edit raced between the preceding ReadSeq and this call).
+// guard.  The write itself always succeeds.  If the window's seq is not n
+// when a guarded operation runs (opening the style file, reading body or
+// data, writing data, or the first read of a log opened afterwards), that
+// operation fails with "seq mismatch".  The guard is per window, not per
+// connection.
 func (w *Win) WriteSeq(n int) error {
 	fid, err := w.fs.Open(fmt.Sprintf("%d/seq", w.id), plan9.OWRITE)
 	if err != nil {
 		return err
 	}
 	defer fid.Close()
-	if _, err = fmt.Fprintf(fid, "%d", n); err != nil {
-		if errors.Is(err, ErrSeqMismatch) {
-			return ErrSeqMismatch
-		}
-		return err
-	}
-	return nil
+	_, err = fmt.Fprintf(fid, "%d", n)
+	return err
+}
+
+// isMissingSeq reports whether err from opening <id>/seq means the window
+// exists but has no seq file (an acme without seq support), as opposed to
+// the window being gone.  Over 9P the walk stops at seq and the client
+// reports "file 'N/seq' not found"; a missing window fails at the first
+// element with acme's "file does not exist".
+func isMissingSeq(err error, id int) bool {
+	msg := err.Error()
+	return msg == fmt.Sprintf("file '%d/seq' not found", id) ||
+		strings.HasSuffix(msg, "/seq' file does not exist") // native Plan 9
 }
 
 // A WinLogEvent is a single body-edit event read from a window's log file.
@@ -430,20 +437,20 @@ type WinLogEvent struct {
 
 // ReadWriteSeq records the window's current edit-sequence position with acme.
 // It opens <id>/seq ORDWR, reads the current seq number, writes it back on
-// the same fid, then closes it.  Acme uses the write to determine the
-// starting position for seq-guarded files (log, style, etc.) on subsequent
-// reads or writes.  The seq value is returned so the caller can initialise
-// its own counter.
+// the same fid, then closes it.  Acme uses the written value as the starting
+// position of logs opened afterwards and as the guard for the operations
+// listed under WriteSeq.  The seq value is returned so the caller can
+// initialise its own counter.
 //
-// If a body edit races between the read and the write, acme rejects the write
-// with ErrSeqMismatch; the caller should retry ReadWriteSeq immediately.  If
-// the seq file does not exist (older acme), ReadWriteSeq returns (0, nil)
-// and is a no-op.
+// The write always succeeds; an edit that lands after the read shows up as
+// ErrSeqMismatch from the next guarded operation, and the caller should call
+// ReadWriteSeq again.  If the window has no seq file (older acme),
+// ReadWriteSeq returns (0, nil) and is a no-op.
 func (w *Win) ReadWriteSeq() (int, error) {
 	fid, err := w.fs.Open(fmt.Sprintf("%d/seq", w.id), plan9.ORDWR)
 	if err != nil {
-		if err.Error() == "file does not exist" {
-			return 0, nil // older acme without a seq file; skip guard
+		if isMissingSeq(err, w.id) {
+			return 0, nil
 		}
 		return 0, err
 	}
@@ -458,9 +465,6 @@ func (w *Win) ReadWriteSeq() (int, error) {
 		return 0, fmt.Errorf("parse seq %q: %w", strings.TrimSpace(string(buf[:n])), err)
 	}
 	if _, err := fid.Write(buf[:n]); err != nil {
-		if errors.Is(err, ErrSeqMismatch) {
-			return 0, ErrSeqMismatch
-		}
 		return 0, err
 	}
 	return seq, nil

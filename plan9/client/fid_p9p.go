@@ -4,6 +4,7 @@
 package client
 
 import (
+	"context"
 	"io"
 	"os"
 	"strings"
@@ -97,12 +98,18 @@ func (fid *Fid) Qid() plan9.Qid {
 }
 
 func (fid *Fid) Read(b []byte) (n int, err error) {
-	return fid.readAt(b, -1)
+	return fid.readAt(context.Background(), b, -1)
+}
+
+// ReadContext is like Read, but if ctx is done before the server
+// answers, it flushes the read and returns ctx.Err().
+func (fid *Fid) ReadContext(ctx context.Context, b []byte) (n int, err error) {
+	return fid.readAt(ctx, b, -1)
 }
 
 func (fid *Fid) ReadAt(b []byte, offset int64) (n int, err error) {
 	for len(b) > 0 {
-		m, err := fid.readAt(b, offset)
+		m, err := fid.readAt(context.Background(), b, offset)
 		if err != nil {
 			return n, err
 		}
@@ -115,7 +122,7 @@ func (fid *Fid) ReadAt(b []byte, offset int64) (n int, err error) {
 	return n, nil
 }
 
-func (fid *Fid) readAt(b []byte, offset int64) (n int, err error) {
+func (fid *Fid) readAt(ctx context.Context, b []byte, offset int64) (n int, err error) {
 	conn, err := fid.conn()
 	if err != nil {
 		return 0, err
@@ -132,7 +139,7 @@ func (fid *Fid) readAt(b []byte, offset int64) (n int, err error) {
 		fid.f.Unlock()
 	}
 	tx := &plan9.Fcall{Type: plan9.Tread, Fid: fid.fid, Offset: uint64(o), Count: uint32(n)}
-	rx, err := conn.rpc(tx, nil)
+	rx, err := conn.rpcContext(ctx, tx, nil)
 	if err != nil {
 		return 0, err
 	}

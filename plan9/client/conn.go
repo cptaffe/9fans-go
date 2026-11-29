@@ -4,6 +4,7 @@
 package client // import "9fans.net/go/plan9/client"
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"sync"
@@ -79,6 +80,7 @@ type conn struct {
 	err      error
 	tagmap   map[uint16]chan *plan9.Fcall
 	freetag  map[uint16]bool
+	held     map[uint16]bool
 	freefid  map[uint32]bool
 	nexttag  uint16
 	nextfid  uint32
@@ -94,6 +96,7 @@ func NewConn(rwc io.ReadWriteCloser) (*Conn, error) {
 		rwc:      rwc,
 		tagmap:   make(map[uint16]chan *plan9.Fcall),
 		freetag:  make(map[uint16]bool),
+		held:     make(map[uint16]bool),
 		freefid:  make(map[uint32]bool),
 		nexttag:  1,
 		nextfid:  1,
@@ -163,6 +166,9 @@ func (c *conn) newtag(ch chan *plan9.Fcall) (uint16, error) {
 	defer c.x.Unlock()
 	var tagnum uint16
 	for tagnum = range c.freetag {
+		if c.held[tagnum] {
+			continue
+		}
 		delete(c.freetag, tagnum)
 		goto found
 	}
@@ -230,7 +236,133 @@ func (c *conn) write(f *plan9.Fcall) error {
 
 var yourTurn plan9.Fcall
 
-func (c *conn) rpc(tx *plan9.Fcall, clunkFid *Fid) (rx *plan9.Fcall, err error) {
+func (c *conn) await(ch chan *plan9.Fcall) (*plan9.Fcall, error) {
+	for rx := range ch {
+		if rx != &yourTurn {
+			return rx, nil
+		}
+		if err := c.takeTurn(); err != nil {
+			return nil, err
+		}
+	}
+	return nil, c.getErr()
+}
+
+func (c *conn) takeTurn() error {
+	rx, err := c.read()
+	if err != nil {
+		return err
+	}
+	c.mux(rx)
+	return nil
+}
+
+func (c *conn) awaitContext(ctx context.Context, tag uint16, ch chan *plan9.Fcall) (*plan9.Fcall, error) {
+	fch := make(chan *plan9.Fcall, 1)
+	errc := make(chan error, 1)
+	stop := context.AfterFunc(ctx, func() {
+		if err := c.flush(tag, fch); err != nil {
+			errc <- err
+		}
+	})
+	var reply *plan9.Fcall
+	flushing := false
+	finish := func() (*plan9.Fcall, error) {
+		if r := c.forget(tag, ch); reply == nil {
+			reply = r
+		}
+		if reply == nil {
+			return nil, ctx.Err()
+		}
+		return reply, nil
+	}
+	for {
+		select {
+		case rx := <-ch:
+			if rx == &yourTurn {
+				select {
+				case <-fch:
+					c.passTurn()
+					return finish()
+				default:
+				}
+				if err := c.takeTurn(); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			reply = rx
+			if !flushing && stop() {
+				return reply, nil
+			}
+			flushing = true
+		case rx := <-fch:
+			if rx == &yourTurn {
+				if err := c.takeTurn(); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			return finish()
+		case err := <-errc:
+			return nil, err
+		}
+	}
+}
+
+func (c *conn) passTurn() {
+	c.x.Lock()
+	defer c.x.Unlock()
+	c.passTurnLocked()
+}
+
+func (c *conn) passTurnLocked() {
+	c.muxer = false
+	for _, ch := range c.tagmap {
+		c.muxer = true
+		ch <- &yourTurn
+		break
+	}
+}
+
+func (c *conn) flush(oldtag uint16, ch chan *plan9.Fcall) error {
+	c.x.Lock()
+	c.held[oldtag] = true
+	c.x.Unlock()
+	tag, err := c.newtag(ch)
+	if err != nil {
+		return err
+	}
+	c.w.Lock()
+	err = c.write(&plan9.Fcall{Type: plan9.Tflush, Tag: tag, Oldtag: oldtag})
+	c.w.Unlock()
+	return err
+}
+
+func (c *conn) forget(tag uint16, ch chan *plan9.Fcall) *plan9.Fcall {
+	c.x.Lock()
+	defer c.x.Unlock()
+	delete(c.held, tag)
+	if c.tagmap[tag] == ch {
+		delete(c.tagmap, tag)
+		c.freetag[tag] = true
+	}
+	select {
+	case rx := <-ch:
+		if rx != &yourTurn {
+			return rx
+		}
+		c.passTurnLocked()
+	default:
+	}
+	return nil
+}
+
+func (c *conn) rpc(tx *plan9.Fcall, clunkFid *Fid) (*plan9.Fcall, error) {
+	return c.rpcContext(context.Background(), tx, clunkFid)
+}
+
+func (c *conn) rpcContext(ctx context.Context, tx *plan9.Fcall, clunkFid *Fid) (rx *plan9.Fcall, err error) {
 	ch := make(chan *plan9.Fcall, 1)
 	tx.Tag, err = c.newtag(ch)
 	if err != nil {
@@ -250,20 +382,15 @@ func (c *conn) rpc(tx *plan9.Fcall, clunkFid *Fid) (rx *plan9.Fcall, err error) 
 		return nil, err
 	}
 
-	for rx = range ch {
-		if rx != &yourTurn {
-			break
-		}
-		rx, err = c.read()
-		if err != nil {
-			break
-		}
-		c.mux(rx)
+	if ctx.Done() == nil {
+		rx, err = c.await(ch)
+	} else {
+		rx, err = c.awaitContext(ctx, tx.Tag, ch)
+	}
+	if err != nil {
+		return nil, err
 	}
 
-	if rx == nil {
-		return nil, c.getErr()
-	}
 	if clunkFid != nil {
 		// Recycle the fid number only after the server has responded
 		// to the Tclunk.  Proxy servers (e.g. 9pserve/acme) keep the

@@ -8,6 +8,7 @@ package acme // import "9fans.net/go/acme"
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -260,7 +261,13 @@ type LogEvent struct {
 
 // Read reads an event from the acme log file.
 func (r *LogReader) Read() (LogEvent, error) {
-	n, err := r.f.Read(r.buf[:])
+	return r.ReadContext(context.Background())
+}
+
+// ReadContext is like Read, but if ctx is done before an event comes,
+// it abandons the read and returns ctx.Err().
+func (r *LogReader) ReadContext(ctx context.Context) (LogEvent, error) {
+	n, err := r.f.ReadContext(ctx, r.buf[:])
 	if err != nil {
 		return LogEvent{}, err
 	}

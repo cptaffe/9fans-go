@@ -357,6 +357,20 @@ func (w *Win) ReadBody() ([]byte, error) {
 	return io.ReadAll(fid)
 }
 
+// ReadData reads the runes [q0, q1) of the body.  It opens xdata afresh, so
+// the open takes a seq guard armed just before; see the seq file notes.
+func (w *Win) ReadData(q0, q1 int) ([]byte, error) {
+	if err := w.Addr("#%d,#%d", q0, q1); err != nil {
+		return nil, err
+	}
+	fid, err := w.fs.Open(fmt.Sprintf("%d/xdata", w.id), plan9.OREAD)
+	if err != nil {
+		return nil, err
+	}
+	defer fid.Close()
+	return io.ReadAll(fid)
+}
+
 // Style writes data to the window's style file and closes it, triggering
 // an atomic style flush in acme.  A nil or empty data clears all styles.
 // Unlike other file accessors, a fresh fid is opened on each call because

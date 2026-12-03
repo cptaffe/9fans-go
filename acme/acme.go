@@ -390,6 +390,26 @@ func (w *Win) Spans(data []byte) error {
 	return nil
 }
 
+// Styles returns acme's styles file, its theme, followed by the window's,
+// its own: lines of a name and its colors, where a later line for a name
+// wins.
+func (w *Win) Styles() ([]byte, error) {
+	var b []byte
+	for _, name := range []string{"styles", fmt.Sprintf("%d/styles", w.id)} {
+		fid, err := w.fs.Open(name, plan9.OREAD)
+		if err != nil {
+			return nil, err
+		}
+		data, err := io.ReadAll(fid)
+		fid.Close()
+		if err != nil {
+			return nil, err
+		}
+		b = append(b, data...)
+	}
+	return b, nil
+}
+
 // The seq file works like addr.  Writing N arms a guard on the window.  The
 // next open of body, data, xdata, spans or log takes the guard onto that
 // open file: every read and write through it then fails with ErrSeqMismatch

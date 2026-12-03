@@ -371,19 +371,16 @@ func (w *Win) ReadData(q0, q1 int) ([]byte, error) {
 	return io.ReadAll(fid)
 }
 
-// Style writes data to the window's style file and closes it, triggering
-// an atomic style flush in acme.  A nil or empty data clears all styles.
-// Unlike other file accessors, a fresh fid is opened on each call because
-// acme flushes the style only at close (clunk).
-func (w *Win) Style(data []byte) error {
-	fid, err := w.fs.Open(fmt.Sprintf("%d/style", w.id), plan9.OWRITE)
+// Spans writes data, lines of "start length name", to the window's spans
+// file.  Acme applies them as the file is closed: without an address they
+// replace all the window's spans, and after Addr those in the address, so
+// empty data clears them.
+func (w *Win) Spans(data []byte) error {
+	fid, err := w.fs.Open(fmt.Sprintf("%d/spans", w.id), plan9.OWRITE)
 	if err != nil {
 		return err
 	}
 	defer fid.Close()
-	if len(data) == 0 {
-		return nil
-	}
 	if _, err = fid.Write(data); err != nil {
 		if errors.Is(err, ErrSeqMismatch) {
 			return ErrSeqMismatch
@@ -394,7 +391,7 @@ func (w *Win) Style(data []byte) error {
 }
 
 // The seq file works like addr.  Writing N arms a guard on the window.  The
-// next open of body, data, xdata, style or log takes the guard onto that
+// next open of body, data, xdata, spans or log takes the guard onto that
 // open file: every read and write through it then fails with ErrSeqMismatch
 // once the body has moved past N, and a log opened under a guard starts at
 // N.  Acme resets the guard when seq is opened with no other opens, so Win
